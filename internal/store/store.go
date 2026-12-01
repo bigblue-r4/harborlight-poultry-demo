@@ -30,6 +30,7 @@ import (
 	"lukechampine.com/blake3"
 
 	"github.com/bigblue-r4/harborlight-poultry-demo/internal/encrypt"
+	"github.com/bigblue-r4/harborlight-poultry-demo/internal/fsutil"
 	"github.com/bigblue-r4/harborlight-poultry-demo/internal/merkle"
 	"github.com/bigblue-r4/harborlight-poultry-demo/internal/signer"
 )
@@ -53,6 +54,10 @@ type Entry struct {
 // ErrMissingTreeHead reports a log that has entries but no tree-head.json. The
 // head is what makes a truncated or edited log detectable, so its absence is
 // treated as tampering, not as a fresh store.
+// syncLog forces appended log bytes to disk. A variable so tests can check
+// that it runs before the head is written.
+var syncLog = (*os.File).Sync
+
 var ErrMissingTreeHead = errors.New("tree head missing for a non-empty log: the head file was removed (log may have been truncated)")
 
 // ErrUnexpectedSigner reports a tree head signed by a key other than the
@@ -61,6 +66,9 @@ var ErrMissingTreeHead = errors.New("tree head missing for a non-empty log: the 
 // the signature must come from that signer or from the trust allowlist passed
 // to OpenTrusting (which is how a key rotation keeps opening the old head).
 var ErrUnexpectedSigner = errors.New("tree head signed by a key that is neither this witness's signer nor in the trust allowlist: the head may have been forged")
+
+// ErrHeadNotSigned reports a missing signature when verification pins are required.
+var ErrHeadNotSigned = errors.New("tree head is not signed")
 
 // TreeHead is the Merkle log head stored at tree-head.json.
 type TreeHead struct {
@@ -81,10 +89,15 @@ type Store struct {
 	s   signer.Signer // nil → BLAKE3-MAC mode (Phase 1)
 	// trusted: other keys whose heads are accepted when s is set (see OpenTrusting).
 	trusted []ed25519.PublicKey
+	pinned  []ed25519.PublicKey
 	// unsignedHead: opened with a signer, but the stored head carried no
 	// signature (see OpenedWithUnsignedHead).
 	unsignedHead bool
 	recovered    Recovery
+	readOnly     bool      // opened by OpenPinned: never writes
+	uncovered    Uncovered // OpenPinned: what follows the covered records
+	last         Entry     // the newest record, for Last
+	hasLast      bool
 	seq          uint64
 	leaves       [][32]byte
 	f            *os.File
@@ -104,6 +117,104 @@ func Open(dir string, key []byte, s signer.Signer) (*Store, error) {
 // rotation the existing head is signed by the old key; with the old key
 // trusted it opens, and the next Append signs with s. Ignored when s is nil.
 func OpenTrusting(dir string, key []byte, s signer.Signer, trusted []ed25519.PublicKey) (*Store, error) {
+	return openStore(dir, key, s, trusted, nil)
+}
+
+// OpenPinned opens the log read-only for verification (verify, prove, audit).
+// Non-empty pins require a signed head from one of those keys; empty pins
+// check the MAC and any signature as Open(dir, key, nil) does.
+//
+// It never changes the files, so it is safe while the witness daemon is
+// appending. It reads the head first and then the log, and verifies the
+// records the head covers. Records after them (appended since the head was
+// read, or an interrupted write) are not verified and not moved: they are
+// reported by Uncovered. Only the daemon's Open moves a crash tail aside. The
+// returned store cannot Append.
+func OpenPinned(dir string, key []byte, pinned []ed25519.PublicKey) (*Store, error) {
+	v, err := readCommitted(dir, key, pinned)
+	if err != nil {
+		return nil, fmt.Errorf("store: tree head integrity: %w", err)
+	}
+	st := &Store{dir: dir, key: key, pinned: pinned, readOnly: true, uncovered: v.uncovered, leaves: v.leaves}
+	if n := len(v.entries); n > 0 {
+		st.last, st.hasLast, st.seq = v.entries[n-1], true, v.entries[n-1].Seq
+	}
+	return st, nil
+}
+
+// readOnlyAttempts bounds the retries when the head covers more records than
+// the log read after it holds (the daemon replacing a crash tail at start).
+const readOnlyAttempts = 5
+
+// committedLog is the log as covered by its stored head.
+type committedLog struct {
+	entries   []Entry
+	leaves    [][32]byte
+	uncovered Uncovered
+}
+
+// readCommitted reads the stored head, then the log, and verifies the head
+// against the records it covers. Reading the head first is what makes this
+// safe beside a running writer: records reach the log before the head that
+// covers them, so the log read afterwards holds at least head.Size records,
+// and those can no longer change.
+func readCommitted(dir string, key []byte, pinned []ed25519.PublicKey) (committedLog, error) {
+	path := filepath.Join(dir, logFilename)
+	var lastErr error
+	for i := 0; i < readOnlyAttempts; i++ {
+		if i > 0 {
+			time.Sleep(50 * time.Millisecond)
+		}
+		head, headErr := readStoredHead(dir)
+		if headErr != nil && !os.IsNotExist(headErr) {
+			return committedLog{}, headErr
+		}
+		entries, ends, _, size, err := readLog(path, key)
+		if err != nil {
+			return committedLog{}, err
+		}
+		if os.IsNotExist(headErr) {
+			// No head: fine for an empty log only (verifyTreeHead says why).
+			if len(entries) > 0 {
+				lastErr = ErrMissingTreeHead
+				continue
+			}
+			if err := verifyTreeHead(dir, key, nil, nil, pinned, nil); err != nil {
+				return committedLog{}, err
+			}
+			return committedLog{uncovered: Uncovered{Bytes: size}}, nil
+		}
+		if uint64(len(entries)) < head.Size {
+			lastErr = fmt.Errorf("tree head size mismatch: stored %d, log has %d", head.Size, len(entries))
+			continue
+		}
+		entries = entries[:head.Size]
+		leaves := make([][32]byte, len(entries))
+		for j, e := range entries {
+			leaves[j] = leafHash(e)
+		}
+		if err := checkTreeHead(head, key, nil, nil, pinned, leaves); err != nil {
+			return committedLog{}, err
+		}
+		var cut int64
+		if len(entries) > 0 {
+			cut = ends[len(entries)-1]
+		}
+		u := Uncovered{Records: len(ends) - len(entries), Bytes: size - cut}
+		return committedLog{entries: entries, leaves: leaves, uncovered: u}, nil
+	}
+	return committedLog{}, lastErr
+}
+
+// Uncovered describes what a read-only open found after the records the
+// stored head covers: records the daemon appended after the head was read, or
+// the tail of an interrupted write. Nothing there is verified.
+type Uncovered struct {
+	Records int   // complete, readable records
+	Bytes   int64 // all bytes after the covered records, those included
+}
+
+func openStore(dir string, key []byte, s signer.Signer, trusted, pinned []ed25519.PublicKey) (*Store, error) {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, err
 	}
@@ -126,11 +237,11 @@ func OpenTrusting(dir string, key []byte, s signer.Signer, trusted []ed25519.Pub
 	// signed (signing it would let anyone with the machine key get a forged
 	// record signed by restarting the witness).
 	committed := len(leaves)
-	if len(leaves) > 0 {
+	if len(leaves) > 0 || len(pinned) > 0 {
 		if h, err := readStoredHead(dir); err == nil && h.Size >= 1 && h.Size+1 == uint64(len(leaves)) {
 			committed = int(h.Size)
 		}
-		if err := verifyTreeHead(dir, key, s, trusted, leaves[:committed]); err != nil {
+		if err := verifyTreeHead(dir, key, s, trusted, pinned, leaves[:committed]); err != nil {
 			return nil, fmt.Errorf("store: tree head integrity: %w", err)
 		}
 	}
@@ -161,14 +272,16 @@ func OpenTrusting(dir string, key []byte, s signer.Signer, trusted []ed25519.Pub
 	}
 	if committed < len(leaves) {
 		// Not a clean crash tail: the head must cover every record.
-		if err := verifyTreeHead(dir, key, s, trusted, leaves); err != nil {
+		if err := verifyTreeHead(dir, key, s, trusted, pinned, leaves); err != nil {
 			return nil, fmt.Errorf("store: tree head integrity: %w", err)
 		}
 	}
 
 	var seq uint64
+	var last Entry
 	if len(entries) > 0 {
-		seq = entries[len(entries)-1].Seq
+		last = entries[len(entries)-1]
+		seq = last.Seq
 	}
 
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
@@ -183,7 +296,7 @@ func OpenTrusting(dir string, key []byte, s signer.Signer, trusted []ed25519.Pub
 		}
 	}
 
-	return &Store{dir: dir, key: key, s: s, trusted: trusted, unsignedHead: unsigned, recovered: rec, seq: seq, leaves: leaves, f: f}, nil
+	return &Store{dir: dir, key: key, s: s, trusted: trusted, pinned: pinned, unsignedHead: unsigned, recovered: rec, last: last, hasLast: len(entries) > 0, seq: seq, leaves: leaves, f: f}, nil
 }
 
 // Recovery describes a crash tail removed from the log when it was opened.
@@ -192,6 +305,17 @@ type Recovery struct {
 	UncommittedRecords int    // complete records the head did not yet cover (0 or 1)
 	QuarantineFile     string // where the bytes were moved; never deleted
 }
+
+// Last returns the newest record in the log (false when the log is empty).
+func (s *Store) Last() (Entry, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.last, s.hasLast
+}
+
+// Uncovered reports what OpenPinned found after the records the head covers
+// (zero for Open, which moves a crash tail aside instead; see Recovered).
+func (s *Store) Uncovered() Uncovered { return s.uncovered }
 
 // Recovered reports a crash tail found and moved aside by Open (zero if none).
 // The caller should record it: the log is intact up to its signed head, and
@@ -211,6 +335,35 @@ func (s *Store) RootAt(size uint64) (string, error) {
 	return hex.EncodeToString(root[:]), nil
 }
 
+// LeafCount returns the number of records (Merkle leaves) in the log.
+func (s *Store) LeafCount() uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return uint64(len(s.leaves))
+}
+
+// LeafAt returns the Merkle leaf hash of record i (false if i is out of range).
+func (s *Store) LeafAt(i uint64) ([32]byte, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if i >= uint64(len(s.leaves)) {
+		return [32]byte{}, false
+	}
+	return s.leaves[i], true
+}
+
+// LeavesFrom returns a copy of the leaf hashes from index from to the end.
+// Leaf hashes are computable from plaintext records only; they reveal no
+// record content, so they can be published for off-host continuity checks.
+func (s *Store) LeavesFrom(from uint64) [][32]byte {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if from >= uint64(len(s.leaves)) {
+		return nil
+	}
+	return append([][32]byte(nil), s.leaves[from:]...)
+}
+
 // OpenedWithUnsignedHead reports that the store was opened with a signer but
 // the stored head had no signature. That is expected once, when signing is
 // first configured for an existing log; otherwise someone stripped the
@@ -224,6 +377,9 @@ func (s *Store) OpenedWithUnsignedHead() bool {
 func (s *Store) Append(level, event, source string, data interface{}) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.readOnly {
+		return errors.New("store: opened read-only for verification")
+	}
 
 	s.seq++
 	// Sanitize string fields to valid UTF-8 so json.Marshal produces a stable
@@ -262,23 +418,28 @@ func (s *Store) Append(level, event, source string, data interface{}) error {
 	if _, err := s.f.Write(frame); err != nil {
 		return err
 	}
+	// The record must be on disk before a head that covers it. Without this
+	// sync a power cut can persist the new head but not the appended bytes
+	// (ext4 flushes a rename-replaced file early; a plain append can still
+	// sit in the page cache). The log is then behind its own head, Open
+	// reports "log tampered", and the witness never starts again. Seen on
+	// a real power cut 2026-11-19: 83639 records on disk, head said 83641.
+	if err := syncLog(s.f); err != nil {
+		return fmt.Errorf("store: sync log: %w", err)
+	}
 
 	s.leaves = append(s.leaves, leafHash(e))
+	s.last, s.hasLast = e, true
 	return writeTreeHead(s.dir, s.key, s.s, s.leaves)
-}
-
-// Snapshot flushes and returns the raw encrypted log bytes.
-func (s *Store) Snapshot() ([]byte, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	_ = s.f.Sync()
-	return os.ReadFile(filepath.Join(s.dir, logFilename))
 }
 
 // Close flushes and closes the log.
 func (s *Store) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.f == nil {
+		return nil
+	}
 	_ = s.f.Sync()
 	return s.f.Close()
 }
@@ -302,9 +463,20 @@ func (s *Store) Head() TreeHead {
 
 // VerifyIntegrity decrypts all entries, rebuilds the Merkle tree, and checks
 // the stored tree head. Returns the number of verified leaves and any error.
+//
+// On a read-only store (OpenPinned) it reads the head and log again the same
+// safe way and checks the records the head now covers.
 func (s *Store) VerifyIntegrity() (uint64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
+	if s.readOnly {
+		v, err := readCommitted(s.dir, s.key, s.pinned)
+		if err != nil {
+			return 0, err
+		}
+		return uint64(len(v.leaves)), nil
+	}
 
 	entries, err := ReadAll(s.dir, s.key)
 	if err != nil {
@@ -314,10 +486,10 @@ func (s *Store) VerifyIntegrity() (uint64, error) {
 	for i, e := range entries {
 		leaves[i] = leafHash(e)
 	}
-	if len(leaves) == 0 {
+	if len(leaves) == 0 && len(s.pinned) == 0 {
 		return 0, nil
 	}
-	if err := verifyTreeHead(s.dir, s.key, s.s, s.trusted, leaves); err != nil {
+	if err := verifyTreeHead(s.dir, s.key, s.s, s.trusted, s.pinned, leaves); err != nil {
 		return 0, err
 	}
 	return uint64(len(leaves)), nil
@@ -332,6 +504,11 @@ func (s *Store) InclusionProof(index uint64) (merkle.Proof, Entry, error) {
 	entries, err := ReadAll(s.dir, s.key)
 	if err != nil {
 		return merkle.Proof{}, Entry{}, err
+	}
+	// Prove against the records this store holds (for OpenPinned, those the
+	// head covered), not any appended since, so the proof matches Head.
+	if len(entries) > len(s.leaves) {
+		entries = entries[:len(s.leaves)]
 	}
 	if index >= uint64(len(entries)) {
 		return merkle.Proof{}, Entry{}, fmt.Errorf("index %d out of range (log has %d entries)", index, len(entries))
@@ -465,11 +642,7 @@ func writeTreeHead(dir string, key []byte, s signer.Signer, leaves [][32]byte) e
 	if err != nil {
 		return err
 	}
-	tmp := filepath.Join(dir, treeHeadFilename+".tmp")
-	if err := os.WriteFile(tmp, data, 0600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, filepath.Join(dir, treeHeadFilename))
+	return fsutil.WriteFileAtomic(filepath.Join(dir, treeHeadFilename), data, 0600)
 }
 
 // verifyTreeHead reads tree-head.json and checks it against the given leaf set.
@@ -479,10 +652,14 @@ func writeTreeHead(dir string, key []byte, s signer.Signer, leaves [][32]byte) e
 // only taken at its word when no signer is available to pin to. If s is
 // non-nil and no sig is present, it does not fail (allows Phase 1 → Phase 2
 // transition without a re-init); Open reports it through OpenedWithUnsignedHead.
-func verifyTreeHead(dir string, key []byte, s signer.Signer, trusted []ed25519.PublicKey, leaves [][32]byte) error {
+// Non-empty pinned keys instead require a signature from that set, even without s.
+func verifyTreeHead(dir string, key []byte, s signer.Signer, trusted, pinned []ed25519.PublicKey, leaves [][32]byte) (verifyErr error) {
 	data, err := os.ReadFile(filepath.Join(dir, treeHeadFilename))
 	if err != nil {
 		if os.IsNotExist(err) {
+			if len(pinned) > 0 && len(leaves) == 0 {
+				return fmt.Errorf("%w (head key <missing>, pinned keys %x)", ErrHeadNotSigned, pinned)
+			}
 			if len(leaves) == 0 {
 				return nil // a new, empty store: the head is created on first Append
 			}
@@ -497,6 +674,19 @@ func verifyTreeHead(dir string, key []byte, s signer.Signer, trusted []ed25519.P
 	var head TreeHead
 	if err := json.Unmarshal(data, &head); err != nil {
 		return fmt.Errorf("parse tree head: %w", err)
+	}
+	return checkTreeHead(head, key, s, trusted, pinned, leaves)
+}
+
+// checkTreeHead checks head against leaves: root, size, MAC, and signature
+// (with the signer rules of verifyTreeHead).
+func checkTreeHead(head TreeHead, key []byte, s signer.Signer, trusted, pinned []ed25519.PublicKey, leaves [][32]byte) (verifyErr error) {
+	if len(pinned) > 0 {
+		defer func() {
+			if verifyErr != nil {
+				verifyErr = fmt.Errorf("%w (head key %q, pinned keys %x)", verifyErr, head.SignerKey, pinned)
+			}
+		}()
 	}
 
 	root := merkle.Root(leaves)
@@ -523,6 +713,10 @@ func verifyTreeHead(dir string, key []byte, s signer.Signer, trusted []ed25519.P
 		return errors.New("tree head MAC failed — tree head may have been tampered")
 	}
 
+	if len(pinned) > 0 && head.Signature == "" {
+		return ErrHeadNotSigned
+	}
+
 	// Ed25519 signature check (Phase 2+).
 	if head.Signature != "" {
 		rawSig, err := hex.DecodeString(head.Signature)
@@ -532,6 +726,9 @@ func verifyTreeHead(dir string, key []byte, s signer.Signer, trusted []ed25519.P
 		pubBytes, err := hex.DecodeString(head.SignerKey)
 		if err != nil || len(pubBytes) != ed25519.PublicKeySize {
 			return errors.New("tree head: malformed signer_key")
+		}
+		if len(pinned) > 0 && !keyAccepted(pubBytes, nil, pinned) {
+			return ErrUnexpectedSigner
 		}
 		if s != nil && !keyAccepted(pubBytes, s.PublicKey(), trusted) {
 			return fmt.Errorf("%w (head key %s, this witness's key %s)",
